@@ -19,6 +19,10 @@ def admet_predict(
     atc_code: str | None = None,
     smiles_column: str = "smiles",
     num_workers: int | None = None,
+    backend: str = "pytorch",
+    ov_device: str = "GPU",
+    ov_models_dir: Path | None = None,
+    ov_batch_size: int = 64,
 ) -> None:
     """Make predictions on a dataset using Chemprop models trained on TDC ADMET data.
 
@@ -35,7 +39,10 @@ def admet_predict(
     :param num_workers: Number of workers for the data loader. Zero workers (i.e., sequential data loading)
                         may be faster if not using a GPU, while multiple workers (e.g., 8) are faster with a GPU.
                         If None, defaults to 0 if no GPU is available and 8 if a GPU is available.
-
+    :param backend: Inference backend — ``"pytorch"`` (default) or ``"openvino"``.
+    :param ov_device: OpenVINO device string (``"GPU"``, ``"CPU"``, ``"AUTO"``).
+    :param ov_models_dir: Path to directory containing OpenVINO IR models.
+    :param ov_batch_size: Batch size for OpenVINO inference.
     """
     # Option for no drugbank
     if str(drugbank_path).lower() == "none":
@@ -51,6 +58,10 @@ def admet_predict(
         drugbank_path=drugbank_path,
         atc_code=atc_code,
         num_workers=num_workers,
+        backend=backend,
+        ov_device=ov_device,
+        ov_models_dir=ov_models_dir,
+        ov_batch_size=ov_batch_size,
     )
 
     # Make predictions

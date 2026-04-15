@@ -1,5 +1,7 @@
 """ADMET-AI class to contain ADMET model and prediction function."""
 
+from __future__ import annotations
+
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +26,7 @@ from tqdm import tqdm
 from admet_ai.constants import (
     DEFAULT_DRUGBANK_PATH,
     DEFAULT_MODELS_DIR,
+    DEFAULT_OV_MODELS_DIR,
 )
 from admet_ai.drugbank import (
     create_atc_code_mapping,
@@ -44,6 +47,10 @@ class ADMETModel:
         drugbank_path: Path | None = DEFAULT_DRUGBANK_PATH,
         atc_code: str | None = None,
         num_workers: int | None = None,
+        backend: str = "pytorch",
+        ov_device: str = "GPU",
+        ov_models_dir: Path | str | None = None,
+        ov_batch_size: int = 64,
     ) -> None:
         """Initialize the ADMET-AI model.
 
@@ -57,7 +64,17 @@ class ADMETModel:
         :param num_workers: Number of workers for the data loader. Zero workers (i.e., sequential data loading)
                             may be faster if not using a GPU, while multiple workers (e.g., 8) are faster with a GPU.
                             If None, defaults to 0 if no GPU is available and 8 if a GPU is available.
+        :param backend: Inference backend — ``"pytorch"`` (default) or ``"openvino"``.
+        :param ov_device: OpenVINO device string (``"GPU"``, ``"CPU"``, ``"AUTO"``). Only used when backend is
+                          ``"openvino"``.
+        :param ov_models_dir: Path to directory containing OpenVINO IR models. If None, defaults to
+                              ``resources/models_ov/``.
+        :param ov_batch_size: Batch size for OpenVINO inference (default 64).
         """
+        # Validate backend
+        if backend not in ("pytorch", "openvino"):
+            raise ValueError(f"Invalid backend: {backend!r}. Must be 'pytorch' or 'openvino'.")
+
         # Check parameters
         if atc_code is not None and drugbank_path is None:
             raise ValueError("DrugBank reference set must be provided to filter by ATC code.")
@@ -67,8 +84,10 @@ class ADMETModel:
             num_workers = 8 if torch.cuda.is_available() else 0
 
         # Save parameters
+        self.backend = backend
         self.include_physchem = include_physchem
         self.num_workers = num_workers
+        self.ov_batch_size = ov_batch_size
         self._atc_code = atc_code
 
         # Load DrugBank reference set if needed
@@ -85,7 +104,17 @@ class ADMETModel:
         self.model_lists: list[list[MPNN]] = []
         self.scaler_lists: list[list[StandardScaler | None]] = []
 
-        self._load_model_ensembles(models_dir)
+        if self.backend == "openvino":
+            from admet_ai.openvino_backend import OpenVINOModelEnsemble
+
+            if ov_models_dir is None:
+                ov_models_dir = DEFAULT_OV_MODELS_DIR
+            ov_models_dir = Path(ov_models_dir)
+
+            self.ov_ensembles: list[OpenVINOModelEnsemble] = []
+            self._load_ov_model_ensembles(models_dir, ov_models_dir, ov_device)
+        else:
+            self._load_model_ensembles(models_dir)
 
     def _load_drugbank_data(
         self, drugbank_path: Path | None, atc_code: str | None
@@ -123,9 +152,48 @@ class ADMETModel:
             self.task_lists.append(task_names)
             self.model_lists.append(models)
 
+    def _load_ov_model_ensembles(
+        self, pt_models_dir: Path | str, ov_models_dir: Path, ov_device: str
+    ) -> None:
+        """Load OpenVINO IR model ensembles.
+
+        Task names are read from the original ``.pt`` models (they store the output column names),
+        while inference uses the converted ``.xml``/``.bin`` IR models.
+
+        :param pt_models_dir: Path to the original PyTorch model directory (for task name extraction).
+        :param ov_models_dir: Path to the OpenVINO IR model directory.
+        :param ov_device: OpenVINO device string.
+        """
+        from admet_ai.openvino_backend import OpenVINOModelEnsemble
+
+        self.task_lists = []
+        self.ov_ensembles = []
+
+        pt_model_dirs = sorted(Path(pt_models_dir).iterdir())
+        ov_model_dirs = sorted(Path(ov_models_dir).iterdir())
+
+        if len(pt_model_dirs) != len(ov_model_dirs):
+            raise ValueError(
+                f"Mismatch between PyTorch model dirs ({len(pt_model_dirs)}) "
+                f"and OpenVINO model dirs ({len(ov_model_dirs)}). "
+                f"Run the conversion script first."
+            )
+
+        for pt_dir, ov_dir in zip(pt_model_dirs, ov_model_dirs):
+            # Get task names from the first .pt model
+            pt_paths = sorted(pt_dir.glob("**/*.pt"))
+            task_names = load_output_columns(pt_paths[0])
+            self.task_lists.append(task_names)
+
+            # Load compiled OV models
+            ov_ensemble = OpenVINOModelEnsemble(model_dir=ov_dir, device=ov_device)
+            self.ov_ensembles.append(ov_ensemble)
+
     @property
     def num_ensembles(self) -> int:
         """Get the number of ensembles."""
+        if self.backend == "openvino":
+            return len(self.ov_ensembles)
         return len(self.model_lists)
 
     @property
@@ -172,11 +240,12 @@ class ADMETModel:
         else:
             physchem_preds = None
 
-        # Set up data loader
-        data_loader = self._build_dataloader(mols=mols)
-
-        # Make predictions
-        task_to_preds = self._make_ensemble_predictions(data_loader=data_loader)
+        # Make predictions — branch on backend
+        if self.backend == "openvino":
+            task_to_preds = self._make_ov_ensemble_predictions(mols=mols)
+        else:
+            data_loader = self._build_dataloader(mols=mols)
+            task_to_preds = self._make_ensemble_predictions(data_loader=data_loader)
 
         # Put preds in a DataFrame
         admet_preds = pd.DataFrame(task_to_preds, index=smiles)
@@ -265,6 +334,38 @@ class ADMETModel:
 
                 # Average predictions over models
                 preds = preds.mean(dim=0).numpy()
+
+            for i, task in enumerate(tasks):
+                task_to_preds[task] = preds[:, i]
+
+        return task_to_preds
+
+    def _make_ov_ensemble_predictions(self, mols: list[Chem.Mol]) -> dict[str, np.ndarray]:
+        """Run predictions across OpenVINO model ensembles.
+
+        Featurizes molecules into MolGraphs, batches them manually, and runs
+        inference through compiled OpenVINO IR models.
+
+        :param mols: A list of RDKit molecules.
+        :return: A dictionary mapping task names to numpy arrays of predictions.
+        """
+        from admet_ai.data_utils import batch_molgraphs, create_batches, smiles_to_molgraphs
+
+        task_to_preds: dict[str, np.ndarray] = {}
+
+        for tasks, ov_ensemble in tqdm(
+            zip(self.task_lists, self.ov_ensembles),
+            total=self.num_ensembles,
+            desc="model ensembles (openvino)",
+        ):
+            all_preds = []
+            for batch_mols in create_batches(list(mols), self.ov_batch_size):
+                molgraphs = smiles_to_molgraphs(batch_mols)
+                bmg = batch_molgraphs(molgraphs)
+                batch_preds = ov_ensemble.predict(bmg)  # (batch, n_tasks)
+                all_preds.append(batch_preds)
+
+            preds = np.concatenate(all_preds, axis=0)
 
             for i, task in enumerate(tasks):
                 task_to_preds[task] = preds[:, i]
